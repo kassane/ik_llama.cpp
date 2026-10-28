@@ -1609,6 +1609,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         up->type != GGML_TYPE_TQK6 && up->type != GGML_TYPE_TQK7 &&
+        up->type != GGML_TYPE_TQ2_T && up->type != GGML_TYPE_TQP5 &&
+        up->type != GGML_TYPE_TQP6 && up->type != GGML_TYPE_TQP7 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && (fused_situ_on_gpu || lctx.model.n_gpu_layers == 0) && lctx.lora_adapters.empty()) || (type_op == LLM_FFN_GELU && !act_scales))) {
 
@@ -2391,6 +2393,8 @@ llm_expert_gating_func_type   gating_op,
     } else if (can_use_fmoe && lctx.cparams.fused_moe_up_gate && up_exps->type == gate_exps->type &&
         // iqk has no fused kernel for the trellis types; the generic mul_mat_id path falls back to vec_dot
         up_exps->type != GGML_TYPE_TQK6 && up_exps->type != GGML_TYPE_TQK7 &&
+        up_exps->type != GGML_TYPE_TQ2_T && up_exps->type != GGML_TYPE_TQP5 &&
+        up_exps->type != GGML_TYPE_TQP6 && up_exps->type != GGML_TYPE_TQP7 &&
             (!cache_ids || (!up_exps_b && !gate_exps_b))) {
         ggml_tensor * up_weight = cached_up ? cached_up : up_exps;
         ggml_tensor * gate_weight = cached_gate ? cached_gate : gate_exps;
