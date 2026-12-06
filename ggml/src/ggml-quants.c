@@ -16626,64 +16626,262 @@ void dequantize_row_tqk7(const block_tqk7 * GGML_RESTRICT x, float * GGML_RESTRI
     dequantize_row_tqk_impl(x, y, k, 7);
 }
 
-// TQK x Q8_0 generic kernel: every trellis step t (0..31) of a 128-weight block yields
-// weights 4t..4t+3 = the codebook pair(s) of state(t), dotted against the Q8_0 activations
-// (Q8_0 block k covers steps 8k..8k+7). The fork accelerates this with a precomputed
-// int16 state table; here the codebook is read directly, which is fine for the generic
-// path (a fast iqk GEMM can be added later).
-static void ggml_vec_dot_tqk_q8_0_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
+// TQ2_T / TQK6 / TQK7 x Q8_0: every trellis step t (0..31) of a 128-weight block yields
+// weights 4t..4t+3 = the four codebook weights of state(t) (see ggml_cpu_tq_init),
+// dotted against the Q8_0 activations (Q8_0 block k covers steps 8k..8k+7). Ported from
+// Agention's trellis-llama.cpp (ggml-cpu: SIMD vec_dot for TQ2_T/TQK6/TQK7): a
+// 32768 x 4 int16 state table replaces the per-state hash multiply + two fp16 codebook
+// lookups (220-320 -> 70-76 ns per 128-weight block on AVX2), with an AVX-512 kernel
+// and a table-based scalar fallback. TQP5-7 keep the direct codebook path (64
+// pair-steps, different stream layout).
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)
+#define GGML_TQ_AVX512 1
+#endif
+
+static int16_t ggml_tq_state_i16[(TQ_STATE_MASK + 1)*4];
+
+void ggml_cpu_tq_init(void) {
+    static bool initialized = false;
+    if (initialized) {
+        return;
+    }
+    for (uint32_t st = 0; st <= TQ_STATE_MASK; ++st) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t idx = tq2t_hyb_index(2*st + h);
+            for (uint32_t j = 0; j < 2; ++j) {
+                const float v = GGML_FP16_TO_FP32(tq2t_lut_f16[2*idx + j]) * GGML_TQ_I16_SCALE;
+                ggml_tq_state_i16[4*st + 2*h + j] = (int16_t) (v < 0.0f ? v - 0.5f : v + 0.5f);
+            }
+        }
+    }
+    initialized = true;
+}
+
+// States: the stream is copied with its first 4 bytes repeated after it, so every
+// (circular) 16-bit window is one 32-bit little-endian read; same values as tqk_state.
+static inline void tq_states(const uint8_t * GGML_RESTRICT qs, int kb, uint32_t * GGML_RESTRICT st) {
+    if (kb == 8) {
+        for (int t = 0; t < 32; ++t) {
+            st[t] = (((uint32_t) qs[(t + 31) & 31] << 8) | qs[t]) & TQ_STATE_MASK;
+        }
+        return;
+    }
+    const int nbytes = 4*kb;
+    uint8_t buf[4*8 + 4];
+    memcpy(buf, qs, nbytes);
+    memcpy(buf + nbytes, qs, 4);
+    for (int t = 0; t < 32; ++t) {
+        const uint32_t off = (uint32_t) (31 - t) * (uint32_t) kb;
+        const uint8_t * p = buf + (off >> 3);
+        const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+        st[t] = (w >> (off & 7)) & TQ_STATE_MASK;
+    }
+}
+
+static void ggml_vec_dot_tq_q8_0_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
     const int qk = QK_TQK;
     const int nb = n / qk;
     const size_t bsize = sizeof(ggml_half) + 4*kb;
 
     assert(n % qk == 0);
+    static_assert(QK_TQK == QK_TQ2_T, "TQ2_T and TQK share the kernel");
 
     const uint8_t    * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
 
     float sumf = 0.0f;
 
-    for (int i = 0; i < nb; ++i, x += bsize) {
-        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
-        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+    for (int i = 0; i < nb; i++, x += bsize) {
+        uint32_t st[32];
+        tq_states(x + sizeof(ggml_half), kb, st);
         float sumb = 0.0f;
-        for (int k = 0; k < QK_TQK/QK8_0; ++k) {
+        for (int k = 0; k < QK_TQK/QK8_0; k++) {
             const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQK/QK8_0) + k];
-            float dot = 0.0f;
+            int32_t acc = 0;
             for (int t = 8*k; t < 8*k + 8; ++t) {
-                const uint32_t st = tqk_state(qs, kb, t);
-                const int8_t * GGML_RESTRICT q = yb->qs + 4*(t - 8*k);
-                for (int h = 0; h < 2; ++h) {
-                    const uint32_t idx = tq2t_hyb_index(2*st + h);
-                    dot += tq2t_lut_val(2*idx + 0) * q[0];
-                    dot += tq2t_lut_val(2*idx + 1) * q[1];
-                    q += 2;
-                }
+                const int16_t * w = ggml_tq_state_i16 + 4*st[t];
+                const int8_t  * q = yb->qs + 4*(t - 8*k);
+                acc += w[0]*q[0] + w[1]*q[1] + w[2]*q[2] + w[3]*q[3];
             }
-            sumb += GGML_FP16_TO_FP32(yb->d) * dot;
+            sumb += GGML_FP16_TO_FP32(yb->d) * (float) acc;
         }
-        sumf += d * sumb;
+        sumf += GGML_FP16_TO_FP32(*(const ggml_half *) x) * sumb;
     }
 
-    *s = sumf;
+    *s = sumf * (1.0f / GGML_TQ_I16_SCALE);
 }
 
+#if defined(GGML_TQ_AVX512)
+// AVX-512: the 32 states of a block come from one masked load of the stream bytes and
+// two VPERMB that place, per dword lane t, the bytes holding state t's 16-bit window
+// (constant per type: TQK's window for step t starts at bit (31-t)*K, circularly;
+// TQ2_T's state t is qs[t] | qs[t-1] << 8), then a per-lane variable shift and mask.
+static const uint8_t tq_perm_tq2t[128] = {
+    0,31,0,0, 1,0,1,1, 2,1,2,2, 3,2,3,3, 4,3,4,4, 5,4,5,5, 6,5,6,6, 7,6,7,7,
+    8,7,8,8, 9,8,9,9, 10,9,10,10, 11,10,11,11, 12,11,12,12, 13,12,13,13, 14,13,14,14, 15,14,15,15,
+    16,15,16,16, 17,16,17,17, 18,17,18,18, 19,18,19,19, 20,19,20,20, 21,20,21,21, 22,21,22,22, 23,22,23,23,
+    24,23,24,24, 25,24,25,25, 26,25,26,26, 27,26,27,27, 28,27,28,28, 29,28,29,29, 30,29,30,30, 31,30,31,31,
+};
+static const uint32_t tq_shift_tq2t[32] = {0};
+static const uint8_t tq_perm_tqk6[128] = {
+    23,0,1,2, 22,23,0,1, 21,22,23,0, 21,22,23,0, 20,21,22,23, 19,20,21,22, 18,19,20,21, 18,19,20,21,
+    17,18,19,20, 16,17,18,19, 15,16,17,18, 15,16,17,18, 14,15,16,17, 13,14,15,16, 12,13,14,15, 12,13,14,15,
+    11,12,13,14, 10,11,12,13, 9,10,11,12, 9,10,11,12, 8,9,10,11, 7,8,9,10, 6,7,8,9, 6,7,8,9,
+    5,6,7,8, 4,5,6,7, 3,4,5,6, 3,4,5,6, 2,3,4,5, 1,2,3,4, 0,1,2,3, 0,1,2,3,
+};
+static const uint32_t tq_shift_tqk6[32] = {
+    2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0, 2,4,6,0,
+};
+static const uint8_t tq_perm_tqk7[128] = {
+    27,0,1,2, 26,27,0,1, 25,26,27,0, 24,25,26,27, 23,24,25,26, 22,23,24,25, 21,22,23,24, 21,22,23,24,
+    20,21,22,23, 19,20,21,22, 18,19,20,21, 17,18,19,20, 16,17,18,19, 15,16,17,18, 14,15,16,17, 14,15,16,17,
+    13,14,15,16, 12,13,14,15, 11,12,13,14, 10,11,12,13, 9,10,11,12, 8,9,10,11, 7,8,9,10, 7,8,9,10,
+    6,7,8,9, 5,6,7,8, 4,5,6,7, 3,4,5,6, 2,3,4,5, 1,2,3,4, 0,1,2,3, 0,1,2,3,
+};
+static const uint32_t tq_shift_tqk7[32] = {
+    1,2,3,4,5,6,7,0, 1,2,3,4,5,6,7,0, 1,2,3,4,5,6,7,0, 1,2,3,4,5,6,7,0,
+};
+
+static inline __m512i tq_dot_i16_x32(__m512i acc, __m512i w, __m512i a) {
+#if defined(__AVX512VNNI__)
+    return _mm512_dpwssd_epi32(acc, w, a);
+#else
+    return _mm512_add_epi32(acc, _mm512_madd_epi16(w, a));
+#endif
+}
+
+static void ggml_vec_dot_tq_q8_0_avx512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy,
+                                        int kb, const uint8_t * permt, const uint32_t * shiftt) {
+    const int nb = n / QK_TQK;
+    const int nbytes = 4*kb;
+    const size_t bsize = sizeof(ggml_half) + nbytes;
+    const __mmask64 lmask = (__mmask64) ((1ull << nbytes) - 1);
+
+    const __m512i perm0  = _mm512_loadu_si512(permt);
+    const __m512i perm1  = _mm512_loadu_si512(permt + 64);
+    const __m512i shift0 = _mm512_loadu_si512(shiftt);
+    const __m512i shift1 = _mm512_loadu_si512(shiftt + 16);
+    const __m512i smask  = _mm512_set1_epi32(TQ_STATE_MASK);
+    const long long * tab = (const long long *) ggml_tq_state_i16;
+
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    __m512 acc = _mm512_setzero_ps();
+
+    for (int i = 0; i < nb; ++i, x += bsize, y += QK_TQK/QK8_0) {
+        const __m512i raw = _mm512_maskz_loadu_epi8(lmask, x + sizeof(ggml_half));
+        const __m512i s0 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(perm0, raw), shift0), smask);
+        const __m512i s1 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(perm1, raw), shift1), smask);
+
+        // 8 states -> 32 int16 weights = one Q8_0 block
+        const __m512i w0 = _mm512_i32gather_epi64(_mm512_castsi512_si256(s0),       tab, 8);
+        const __m512i w1 = _mm512_i32gather_epi64(_mm512_extracti64x4_epi64(s0, 1), tab, 8);
+        const __m512i w2 = _mm512_i32gather_epi64(_mm512_castsi512_si256(s1),       tab, 8);
+        const __m512i w3 = _mm512_i32gather_epi64(_mm512_extracti64x4_epi64(s1, 1), tab, 8);
+
+        const __m512i a0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *) y[0].qs));
+        const __m512i a1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *) y[1].qs));
+        const __m512i a2 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *) y[2].qs));
+        const __m512i a3 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *) y[3].qs));
+
+        const __m512i p0 = tq_dot_i16_x32(_mm512_setzero_si512(), w0, a0);
+        const __m512i p1 = tq_dot_i16_x32(_mm512_setzero_si512(), w1, a1);
+        const __m512i p2 = tq_dot_i16_x32(_mm512_setzero_si512(), w2, a2);
+        const __m512i p3 = tq_dot_i16_x32(_mm512_setzero_si512(), w3, a3);
+
+        const float dx = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p0), _mm512_set1_ps(dx * GGML_FP16_TO_FP32(y[0].d)), acc);
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p1), _mm512_set1_ps(dx * GGML_FP16_TO_FP32(y[1].d)), acc);
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p2), _mm512_set1_ps(dx * GGML_FP16_TO_FP32(y[2].d)), acc);
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p3), _mm512_set1_ps(dx * GGML_FP16_TO_FP32(y[3].d)), acc);
+    }
+
+    *s = _mm512_reduce_add_ps(acc) * (1.0f / GGML_TQ_I16_SCALE);
+}
+#elif defined(__AVX2__)
+// AVX2: states in scalar code (the stream is copied with its first 4 bytes repeated
+// after it, so every 16-bit window is one unaligned 32-bit load), table rows loaded
+// as scalars into 4 x 64-bit vectors, then VPMADDWD.
+static void ggml_vec_dot_tq_q8_0_avx2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
+    const int nb = n / QK_TQK;
+    const int nbytes = 4*kb;
+    const size_t bsize = sizeof(ggml_half) + nbytes;
+    const long long * tab = (const long long *) ggml_tq_state_i16;
+
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    uint8_t buf[32 + 4];
+    int32_t st[32];
+
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i, x += bsize, y += QK_TQK/QK8_0) {
+        const uint8_t * qs = x + sizeof(ggml_half);
+        if (kb == 8) {
+            for (int t = 0; t < 32; ++t) {
+                st[t] = (int32_t) ((((uint32_t) qs[(t + 31) & 31] << 8) | qs[t]) & TQ_STATE_MASK);
+            }
+        } else {
+            memcpy(buf, qs, nbytes);
+            memcpy(buf + nbytes, qs, 4);
+            for (int t = 0; t < 32; ++t) {
+                const uint32_t off = (uint32_t) (31 - t) * (uint32_t) kb;
+                uint32_t w;
+                memcpy(&w, buf + (off >> 3), 4);
+                st[t] = (int32_t) ((w >> (off & 7)) & TQ_STATE_MASK);
+            }
+        }
+
+        const float dx = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        for (int k = 0; k < QK_TQK/QK8_0; ++k) {
+            // scalar 64-bit loads beat VPGATHERQQ here (Zen 5: 70-76 vs 83-87 ns/block)
+            const int32_t * sk = st + 8*k;
+            const __m256i w0 = _mm256_set_epi64x(tab[sk[3]], tab[sk[2]], tab[sk[1]], tab[sk[0]]);
+            const __m256i w1 = _mm256_set_epi64x(tab[sk[7]], tab[sk[6]], tab[sk[5]], tab[sk[4]]);
+            const __m256i a0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) y[k].qs));
+            const __m256i a1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (y[k].qs + 16)));
+            const __m256i p  = _mm256_add_epi32(_mm256_madd_epi16(w0, a0), _mm256_madd_epi16(w1, a1));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(dx * GGML_FP16_TO_FP32(y[k].d)), acc);
+        }
+    }
+
+    *s = hsum_float_8(acc) * (1.0f / GGML_TQ_I16_SCALE);
+}
+#endif
+
 void ggml_vec_dot_tqk6_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQK == 0);
     assert(nrc == 1);
     UNUSED(nrc);
-    UNUSED(bs);
     UNUSED(bx);
     UNUSED(by);
-    ggml_vec_dot_tqk_q8_0_impl(n, s, vx, vy, 6);
+    UNUSED(bs);
+#if defined(GGML_TQ_AVX512)
+    ggml_vec_dot_tq_q8_0_avx512(n, s, vx, vy, 6, tq_perm_tqk6, tq_shift_tqk6);
+#elif defined(__AVX2__)
+    ggml_vec_dot_tq_q8_0_avx2(n, s, vx, vy, 6);
+#else
+    ggml_vec_dot_tq_q8_0_impl(n, s, vx, vy, 6);
+#endif
 }
 
 void ggml_vec_dot_tqk7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQK == 0);
     assert(nrc == 1);
     UNUSED(nrc);
-    UNUSED(bs);
     UNUSED(bx);
     UNUSED(by);
-    ggml_vec_dot_tqk_q8_0_impl(n, s, vx, vy, 7);
+    UNUSED(bs);
+#if defined(GGML_TQ_AVX512)
+    ggml_vec_dot_tq_q8_0_avx512(n, s, vx, vy, 7, tq_perm_tqk7, tq_shift_tqk7);
+#elif defined(__AVX2__)
+    ggml_vec_dot_tq_q8_0_avx2(n, s, vx, vy, 7);
+#else
+    ggml_vec_dot_tq_q8_0_impl(n, s, vx, vy, 7);
+#endif
 }
 
 // ===================== TQ2_T / TQP5-7 (trellis siblings of TQK6/7) =====================
@@ -16715,43 +16913,19 @@ void dequantize_row_tq2_t(const block_tq2_t * GGML_RESTRICT x, float * GGML_REST
 // TQ2_T x Q8_0: step t yields weights 4t..4t+3 = the codebook pair(s) of state(t);
 // Q8_0 block k covers steps 8k..8k+7 (same layout as the TQK kernel).
 void ggml_vec_dot_tq2_t_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQ2_T == 0);
     assert(nrc == 1);
     UNUSED(nrc);
-    UNUSED(bs);
     UNUSED(bx);
     UNUSED(by);
-
-    const int nb = n / QK_TQ2_T;
-    const uint8_t    * GGML_RESTRICT x = vx;
-    const block_q8_0 * GGML_RESTRICT y = vy;
-
-    assert(n % QK_TQ2_T == 0);
-
-    float sumf = 0.0f;
-
-    for (int i = 0; i < nb; ++i, x += sizeof(ggml_half) + QK_TQ2_T/4) {
-        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
-        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
-        float sumb = 0.0f;
-        for (int k = 0; k < QK_TQ2_T/QK8_0; ++k) {
-            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQ2_T/QK8_0) + k];
-            float dot = 0.0f;
-            for (int t = 8*k; t < 8*k + 8; ++t) {
-                const uint32_t st = ((uint32_t) qs[(t + 31) % 32] << 8) | qs[t];
-                const int8_t * GGML_RESTRICT q = yb->qs + 4*(t - 8*k);
-                for (int h = 0; h < 2; ++h) {
-                    const uint32_t idx = tq2t_hyb_index(2*st + h);
-                    dot += tq2t_lut_val(2*idx + 0) * q[0];
-                    dot += tq2t_lut_val(2*idx + 1) * q[1];
-                    q += 2;
-                }
-            }
-            sumb += GGML_FP16_TO_FP32(yb->d) * dot;
-        }
-        sumf += d * sumb;
-    }
-
-    *s = sumf;
+    UNUSED(bs);
+#if defined(GGML_TQ_AVX512)
+    ggml_vec_dot_tq_q8_0_avx512(n, s, vx, vy, 8, tq_perm_tq2t, tq_shift_tq2t);
+#elif defined(__AVX2__)
+    ggml_vec_dot_tq_q8_0_avx2(n, s, vx, vy, 8);
+#else
+    ggml_vec_dot_tq_q8_0_impl(n, s, vx, vy, 8);
+#endif
 }
 
 // TQP state of step t (0..63) from the 8*k stream bytes qs (k = 5, 6 or 7): the 16 bits

@@ -5763,6 +5763,10 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
             GGML_PRINT_DEBUG("%s: GELU, Quick GELU, SILU and EXP tables initialized in %f ms\n", __func__, (t_end - t_start)/1000.0f);
         }
 
+        // TQ2_T / TQK6 / TQK7 state -> weights table used by their vec_dot
+        // (after the FP16 table: GGML_FP16_TO_FP32 may be a lookup in it)
+        ggml_cpu_tq_init();
+
         // initialize g_state
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
