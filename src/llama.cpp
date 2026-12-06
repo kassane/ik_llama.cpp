@@ -4980,7 +4980,11 @@ static bool llm_load_tensors(
         if (ml.ncmoe > 0) {
             throw std::runtime_error("-ncmoe | --n-cpu-moe cannot be used with --fit");
         }
-        n_gpu_layers = 999;
+        // an explicit -ngl/-ngld 0 is a CPU-only request (e.g. an MTP draft loaded beside a
+        // target that already fills VRAM): fit has nothing to place, keep it at 0
+        if (n_gpu_layers != 0) {
+            n_gpu_layers = 999;
+        }
     }
 
     model.split_mode   = split_mode;
@@ -5158,7 +5162,9 @@ static bool llm_load_tensors(
                 last = il;
             }
         }
-        if (fit && required_mem > available_mem) {
+        // n_gpu_layers == 0 (CPU-only, see above): required_mem counts every layer, so the
+        // fit placement below must not run - there is nothing on the device to rearrange
+        if (fit && n_gpu_layers > 0 && required_mem > available_mem) {
             auto buft = ggml_backend_cpu_buffer_type();
             if (has_experts) {
             if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH) {
